@@ -30,6 +30,8 @@ enum Event {
     PropertiesLoaded(u64, PathBuf, Result<core::FileProperties, String>),
     PropertiesSaved(u64, PathBuf, Result<core::FileProperties, String>),
     Indexed(u64, PathBuf, Result<crate::content_index::ContentIndex, String>),
+    TrashListed(u64, Result<Vec<core::TrashedItem>, String>),
+    TrashActionFinished(String, Result<(), String>),
     Finished(
         String,
         Option<Vec<PathBuf>>,
@@ -81,6 +83,8 @@ struct ArchiveDialog {
 
 enum Confirm {
     Delete(Vec<PathBuf>),
+    PurgeTrash(Vec<trash::TrashItem>),
+    EmptyTrash,
     Conflict(Vec<PathBuf>, PathBuf, Transfer),
     NewFolder,
     Rename(PathBuf),
@@ -126,8 +130,16 @@ enum ViewMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct GuiPreferences {
     view_mode: ViewMode,
+    theme: ThemeMode,
     icon_card_size: u16,
     show_hidden: bool,
     details_open: bool,
@@ -147,6 +159,7 @@ impl Default for GuiPreferences {
     fn default() -> Self {
         Self {
             view_mode: ViewMode::Details,
+            theme: ThemeMode::System,
             icon_card_size: 136,
             show_hidden: false,
             details_open: false,
@@ -231,6 +244,8 @@ struct Browser {
     window_width: u16,
     window_height: u16,
     view_mode: ViewMode,
+    theme: ThemeMode,
+    applied_theme: Option<ThemeMode>,
     icon_card_size: u16,
     saved_preferences: GuiPreferences,
     icon_columns: usize,
@@ -251,6 +266,12 @@ struct Browser {
     active_operations: usize,
     message: String,
     external_drop_target: Option<PathBuf>,
+    trash_open: bool,
+    trash_items: Vec<core::TrashedItem>,
+    trash_selected: HashSet<std::ffi::OsString>,
+    trash_generation: u64,
+    trash_loading: bool,
+    trash_error: Option<String>,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
 }
@@ -317,6 +338,8 @@ impl Browser {
             window_width: preferences.window_width,
             window_height: preferences.window_height,
             view_mode: preferences.view_mode,
+            theme: preferences.theme,
+            applied_theme: None,
             icon_card_size: preferences.icon_card_size,
             saved_preferences: preferences,
             icon_columns: 1,
@@ -337,6 +360,12 @@ impl Browser {
             active_operations: 0,
             message: String::from("Ready"),
             external_drop_target: None,
+            trash_open: false,
+            trash_items: Vec::new(),
+            trash_selected: HashSet::new(),
+            trash_generation: 0,
+            trash_loading: false,
+            trash_error: None,
             events_tx,
             events_rx,
         };
@@ -346,6 +375,7 @@ impl Browser {
     }
 
     fn load(&mut self, path: PathBuf) {
+        self.trash_open = false;
         self.pending_tab_selection = None;
         self.list_scroll_restore = None;
         self.next_search_generation();
@@ -384,13 +414,23 @@ impl Browser {
         let selected = self.selected.clone();
         let selection_anchor = self.selection_anchor.clone();
         let focus_path = self.focus_path.clone();
+        let was_indexed = self
+            .content_index
+            .as_ref()
+            .is_some_and(|index| index.root() == path)
+            || self.content_index_building.is_some();
+        self.invalidate_content_index();
         self.load(path);
         self.selected = selected.clone();
         self.selection_anchor = selection_anchor.clone();
         self.focus_path = focus_path.clone();
         if !query.trim().is_empty() {
             self.query = query;
-            self.search();
+            if self.content_search && was_indexed {
+                self.index_current_folder();
+            } else {
+                self.search();
+            }
             self.selected = selected;
             self.selection_anchor = selection_anchor;
             self.focus_path = focus_path;
@@ -782,6 +822,7 @@ impl Browser {
 
     fn invalidate_content_index(&mut self) {
         self.content_index = None;
+        self.content_index_building = None;
         self.content_index_generation = self.content_index_generation.wrapping_add(1);
     }
 
@@ -1027,6 +1068,7 @@ impl Browser {
         let sort = self.sort;
         let descending = self.sort_descending;
         let query = self.query.clone();
+        let content_search = self.content_search;
         let search_generation = self.search_generation;
         let search_epoch = self.search_epoch.clone();
         let selected_before = self.selected.clone();
@@ -1046,7 +1088,7 @@ impl Browser {
             };
             let result =
                 core::list_dir(&current, hidden, sort, descending).map_err(|e| e.to_string());
-            let search_result = if query.trim().is_empty() {
+            let search_result = if query.trim().is_empty() || content_search {
                 None
             } else {
                 thread::sleep(std::time::Duration::from_millis(160));
@@ -1705,7 +1747,8 @@ impl Browser {
                 Event::Searched(generation, query, result)
                     if generation == self.search_generation && query == self.query =>
                 match result {
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        core::sort_entries(&mut entries, self.sort, self.sort_descending);
                         let restoring_tab = self
                             .pending_tab_selection
                             .as_ref()
@@ -1916,6 +1959,42 @@ impl Browser {
                     }
                     self.refresh();
                 }
+                Event::TrashListed(generation, result) if generation == self.trash_generation => {
+                    self.trash_loading = false;
+                    match result {
+                        Ok(items) => {
+                            let valid_ids = items
+                                .iter()
+                                .map(|entry| entry.item.id.clone())
+                                .collect::<HashSet<_>>();
+                            self.trash_selected.retain(|id| valid_ids.contains(id));
+                            self.trash_items = items;
+                            self.trash_error = None;
+                        }
+                        Err(error) => {
+                            self.trash_items.clear();
+                            self.trash_selected.clear();
+                            self.trash_error = Some(error);
+                        }
+                    }
+                }
+                Event::TrashActionFinished(message, result) => {
+                    self.active_operations = self.active_operations.saturating_sub(1);
+                    match result {
+                        Ok(()) => {
+                            self.message = message;
+                            self.trash_selected.clear();
+                            if self.trash_open {
+                                self.refresh_trash();
+                            } else {
+                                self.refresh();
+                            }
+                        }
+                        Err(error) => {
+                            self.message = format!("Error: {error}");
+                        }
+                    }
+                }
                 Event::Finished(
                     message,
                     clear_after,
@@ -1925,9 +2004,12 @@ impl Browser {
                 ) => {
                     self.active_operations = self.active_operations.saturating_sub(1);
                     self.message = message;
-                    self.content_index = None;
-                    self.content_index_generation =
-                        self.content_index_generation.wrapping_add(1);
+                    let was_indexed = self
+                        .content_index
+                        .as_ref()
+                        .is_some_and(|index| index.root() == self.current)
+                        || self.content_index_building.is_some();
+                    self.invalidate_content_index();
                     if let Some(paths) = clear_after
                         && self.cut
                         && self.clipboard == paths
@@ -1968,7 +2050,11 @@ impl Browser {
                         }
                     }
                     if self.content_search && !self.query.trim().is_empty() {
-                        self.search();
+                        if was_indexed {
+                            self.index_current_folder();
+                        } else {
+                            self.search();
+                        }
                     }
                 }
                 _ => {}
@@ -1979,6 +2065,14 @@ impl Browser {
 
 impl eframe::App for Browser {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.applied_theme != Some(self.theme) {
+            ctx.set_theme(match self.theme {
+                ThemeMode::System => egui::ThemePreference::System,
+                ThemeMode::Light => egui::ThemePreference::Light,
+                ThemeMode::Dark => egui::ThemePreference::Dark,
+            });
+            self.applied_theme = Some(self.theme);
+        }
         self.handle_events(ctx);
         self.refresh_clipboard_state();
         self.on_key(ctx);
@@ -2209,6 +2303,7 @@ impl eframe::App for Browser {
         }
         let preferences = GuiPreferences {
             view_mode: self.view_mode,
+            theme: self.theme,
             icon_card_size: self.icon_card_size,
             show_hidden: self.show_hidden,
             details_open: self.details_open,
@@ -2366,7 +2461,7 @@ impl Browser {
                                     });
                                     if tab_response.hovered() && !selected {
                                         let stroke = egui::Stroke::new(
-                                            1.0,
+                                            1.0_f32,
                                             ui.visuals().widgets.hovered.bg_fill,
                                         );
                                         ui.painter().rect_stroke(
@@ -2439,7 +2534,7 @@ impl Browser {
                                                         egui::pos2(x, tab_area.response.rect.top() + 4.0),
                                                         egui::pos2(x, tab_area.response.rect.bottom() - 4.0),
                                                     ],
-                                                    egui::Stroke::new(2.0, stroke.color),
+                                                    egui::Stroke::new(2.0_f32, stroke.color),
                                                 );
                                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
                                             }
@@ -2518,6 +2613,48 @@ impl Browser {
     fn show_command_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("commands")
             .show(ctx, |ui| {
+                if self.trash_open {
+                    let trash_name = platform::trash_name();
+                    let has_selected = !self.trash_selected.is_empty();
+                    let has_items = !self.trash_items.is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(has_selected, egui::Button::new("Restore"))
+                            .on_hover_text("Restore selected items to their original locations")
+                            .clicked()
+                        {
+                            let items = self.selected_trash_items();
+                            self.run_trash_action(
+                                format!("Restored {} item(s)", items.len()),
+                                move || core::restore_trash_items(&items),
+                            );
+                        }
+                        if ui
+                            .add_enabled(has_selected, egui::Button::new("Delete permanently"))
+                            .on_hover_text("Permanently remove selected items from Trash")
+                            .clicked()
+                        {
+                            let items = self.selected_trash_items();
+                            self.confirm = Some(Confirm::PurgeTrash(items));
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(has_items, egui::Button::new(format!("Empty {trash_name}")))
+                            .on_hover_text(format!("Permanently delete all items in {trash_name}"))
+                            .clicked()
+                        {
+                            self.confirm = Some(Confirm::EmptyTrash);
+                        }
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_trash();
+                        }
+                        ui.separator();
+                        if ui.button("Back to folder").clicked() {
+                            self.trash_open = false;
+                        }
+                    });
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.menu_button("+ New", |ui| {
                         if ui
@@ -2653,6 +2790,11 @@ impl Browser {
                         {
                             ui.close();
                         }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Theme").weak());
+                        ui.radio_value(&mut self.theme, ThemeMode::System, "System");
+                        ui.radio_value(&mut self.theme, ThemeMode::Light, "Light");
+                        ui.radio_value(&mut self.theme, ThemeMode::Dark, "Dark");
                     });
                     ui.separator();
                     ui.menu_button("Select", |ui| {
@@ -2698,7 +2840,7 @@ impl Browser {
                         egui::Sense::click(),
                     );
                     let icon_rect = sidebar_rect.shrink(7.0);
-                    let icon_stroke = egui::Stroke::new(1.2, ui.visuals().text_color());
+                    let icon_stroke = egui::Stroke::new(1.2_f32, ui.visuals().text_color());
                     ui.painter().rect_stroke(
                         icon_rect,
                         2.0,
@@ -2732,47 +2874,44 @@ impl Browser {
                     if sidebar_response.clicked() {
                         self.navigation_open = !self.navigation_open;
                     }
-                    if ui
-                        .add_enabled(
-                            can_back,
-                            egui::Button::new("←")
-                                .min_size(egui::vec2(navigation_button_size, 28.0))
-                                .frame(false),
-                        )
-                        .on_hover_text(format!("Back ({}, mouse side button)", back_key_hint()))
-                        .clicked()
+                    if nav_arrow_button(
+                        ui,
+                        navigation_button_size,
+                        can_back,
+                        NavArrow::Left,
+                    )
+                    .on_hover_text(format!("Back ({}, mouse side button)", back_key_hint()))
+                    .clicked()
                     {
                         self.go_back();
                     }
-                    if ui
-                        .add_enabled(
-                            can_forward,
-                            egui::Button::new("→")
-                                .min_size(egui::vec2(navigation_button_size, 28.0))
-                                .frame(false),
-                        )
-                        .on_hover_text(format!(
-                            "Forward ({}, mouse side button)",
-                            forward_key_hint()
-                        ))
-                        .clicked()
+                    if nav_arrow_button(
+                        ui,
+                        navigation_button_size,
+                        can_forward,
+                        NavArrow::Right,
+                    )
+                    .on_hover_text(format!(
+                        "Forward ({}, mouse side button)",
+                        forward_key_hint()
+                    ))
+                    .clicked()
                     {
                         self.go_forward();
                     }
                     let parent = core::parent(&self.current);
-                    if ui
-                        .add_enabled(
-                            parent.is_some(),
-                            egui::Button::new("↑")
-                                .min_size(egui::vec2(navigation_button_size, 28.0))
-                                .frame(false),
-                        )
-                        .on_hover_text(if parent.is_some() {
-                            format!("Up one folder ({})", up_key_hint())
-                        } else {
-                            "This is the top-level folder".to_owned()
-                        })
-                        .clicked()
+                    if nav_arrow_button(
+                        ui,
+                        navigation_button_size,
+                        parent.is_some(),
+                        NavArrow::Up,
+                    )
+                    .on_hover_text(if parent.is_some() {
+                        format!("Up one folder ({})", up_key_hint())
+                    } else {
+                        "This is the top-level folder".to_owned()
+                    })
+                    .clicked()
                         && let Some(parent) = parent
                     {
                         let selected = self.current.clone();
@@ -2791,6 +2930,10 @@ impl Browser {
                     }
                     ui.separator();
 
+                    if self.trash_open {
+                        ui.strong(platform::trash_name());
+                        return;
+                    }
                     if self.path_editing {
                         let output = egui::TextEdit::singleline(&mut self.path_edit)
                             .id(egui::Id::new("path"))
@@ -2911,9 +3054,18 @@ impl Browser {
                     }
 
                     ui.separator();
+                    let search_pending =
+                        !self.query.trim().is_empty() && self.search_results.is_none();
+                    let spinner_width = if search_pending { 22.0 } else { 0.0 };
+                    let chip_width = if self.content_search { 82.0 } else { 0.0 };
+                    let menu_width = 38.0;
                     let clear_width = if self.query.is_empty() { 0.0 } else { 28.0 };
-                    let search_width =
-                        (ui.available_width() - clear_width).max(minimum_search_width);
+                    let search_width = (ui.available_width()
+                        - spinner_width
+                        - chip_width
+                        - menu_width
+                        - clear_width)
+                        .max(minimum_search_width);
                     let search = ui.add(
                         egui::TextEdit::singleline(&mut self.query)
                             .id(egui::Id::new("search"))
@@ -2927,7 +3079,19 @@ impl Browser {
                     if search.changed() {
                         self.search();
                     }
-                    ui.menu_button("⋯", |ui| {
+                    if search_pending {
+                        ui.add(egui::Spinner::new().size(14.0));
+                    }
+                    if self.content_search
+                        && ui
+                            .small_button("Contents ×")
+                            .on_hover_text("Searching indexed file contents — click to search names only")
+                            .clicked()
+                    {
+                        self.content_search = false;
+                        self.search();
+                    }
+                    ui.menu_button("...", |ui| {
                         if ui
                             .checkbox(&mut self.content_search, "Search indexed contents")
                             .changed()
@@ -2969,6 +3133,7 @@ impl Browser {
                 ui.heading("Browse");
                 ui.add_space(5.0);
                 self.navigation_item(ui, "Home", self.home.clone(), false, false, false);
+                self.navigation_trash_item(ui);
                 let recent_locations = self
                     .recent_locations
                     .iter()
@@ -3035,6 +3200,219 @@ impl Browser {
             });
     }
 
+    fn navigation_trash_item(&mut self, ui: &mut egui::Ui) {
+        let trash_name = platform::trash_name();
+        let selected = self.trash_open;
+        let row_rect = egui::Rect::from_min_size(
+            ui.next_widget_position(),
+            egui::vec2(ui.available_width(), 28.0),
+        );
+        let row_fill = if selected {
+            ui.visuals().selection.bg_fill
+        } else if ui.rect_contains_pointer(row_rect) {
+            ui.visuals().widgets.hovered.bg_fill
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let frame = egui::Frame::new()
+            .fill(row_fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(4)
+            .inner_margin(egui::Margin::ZERO);
+        let inner = frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                paint_trash_icon(ui);
+                let target_width = ui.available_width();
+                let button = egui::Button::selectable(selected, trash_name)
+                    .truncate()
+                    .frame(false)
+                    .right_text("");
+                ui.add_sized(egui::vec2(target_width, 28.0), button)
+            })
+        });
+        let row_response = inner.response.interact(egui::Sense::click());
+        let response = row_response
+            .union(inner.inner.inner)
+            .on_hover_text(format!("View and restore items in {trash_name}"));
+        if response.clicked() {
+            self.open_trash();
+        }
+    }
+
+    fn open_trash(&mut self) {
+        self.trash_open = true;
+        self.trash_selected.clear();
+        self.refresh_trash();
+    }
+
+    fn refresh_trash(&mut self) {
+        self.trash_generation = self.trash_generation.wrapping_add(1);
+        let generation = self.trash_generation;
+        self.trash_loading = true;
+        self.trash_error = None;
+        let tx = self.events_tx.clone();
+        thread::spawn(move || {
+            let result = core::list_trash().map_err(|error| error.to_string());
+            let _ = tx.send(Event::TrashListed(generation, result));
+        });
+    }
+
+    fn selected_trash_items(&self) -> Vec<trash::TrashItem> {
+        self.trash_items
+            .iter()
+            .filter(|entry| self.trash_selected.contains(&entry.item.id))
+            .map(|entry| entry.item.clone())
+            .collect()
+    }
+
+    fn run_trash_action(
+        &mut self,
+        success_message: String,
+        work: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) {
+        self.confirm = None;
+        self.active_operations += 1;
+        let tx = self.events_tx.clone();
+        thread::spawn(move || {
+            let result = work().map_err(|error| error.to_string());
+            let _ = tx.send(Event::TrashActionFinished(success_message, result));
+        });
+    }
+
+    fn show_trash_view(&mut self, ui: &mut egui::Ui) {
+        let trash_name = platform::trash_name();
+        if self.trash_loading {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.32).max(30.0));
+                ui.spinner();
+                ui.label(format!("Loading {trash_name}…"));
+            });
+            return;
+        }
+        if let Some(error) = self.trash_error.clone() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.32).max(30.0));
+                paint_empty_state_icon(ui, EmptyStateKind::Error);
+                ui.add_space(8.0);
+                ui.heading(format!("Could not open {trash_name}"));
+                ui.label(error);
+                if ui.button("Retry").clicked() {
+                    self.refresh_trash();
+                }
+            });
+            return;
+        }
+        if self.trash_items.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.32).max(30.0));
+                paint_empty_state_icon(ui, EmptyStateKind::EmptyFolder);
+                ui.add_space(8.0);
+                ui.heading(format!("{trash_name} is empty"));
+                ui.label(format!("Items you move to the {trash_name} appear here."));
+            });
+            return;
+        }
+        let items = self.trash_items.clone();
+        let modifiers = ui.input(|input| input.modifiers);
+        let name_width = (ui.available_width() * 0.36).clamp(180.0, 420.0);
+        let deleted_width = 160.0;
+        let origin_width = (ui.available_width() - name_width - deleted_width - 24.0).max(160.0);
+        let mut restore_action: Option<Vec<trash::TrashItem>> = None;
+        let mut purge_action: Option<Vec<trash::TrashItem>> = None;
+
+        TableBuilder::new(ui)
+            .striped(false)
+            .resizable(true)
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::initial(name_width).at_least(140.0))
+            .column(Column::initial(origin_width).at_least(120.0))
+            .column(Column::initial(deleted_width).at_least(110.0))
+            .header(26.0, |mut header| {
+                header.col(|ui| {
+                    ui.strong("Name");
+                });
+                header.col(|ui| {
+                    ui.strong("Original location");
+                });
+                header.col(|ui| {
+                    ui.strong("Date deleted");
+                });
+            })
+            .body(|body| {
+                body.rows(28.0, items.len(), |mut row| {
+                    let item = &items[row.index()];
+                    let is_selected = self.trash_selected.contains(&item.item.id);
+                    row.set_selected(is_selected);
+                    let mut clicked = false;
+
+                    let (_, r1) = row.col(|ui| {
+                        ui.add(egui::Label::new(&item.name).truncate().selectable(false));
+                    });
+                    clicked |= r1.clicked();
+
+                    let (_, r2) = row.col(|ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&item.original_location).weak())
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                    clicked |= r2.clicked();
+
+                    let (_, r3) = row.col(|ui| {
+                        let date_text = platform::format_modified(item.deleted_at);
+                        let display_date = if date_text.is_empty() {
+                            "—".to_owned()
+                        } else {
+                            date_text
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(display_date).weak())
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                    clicked |= r3.clicked();
+
+                    if clicked {
+                        if modifiers.command || modifiers.ctrl {
+                            if !self.trash_selected.remove(&item.item.id) {
+                                self.trash_selected.insert(item.item.id.clone());
+                            }
+                        } else {
+                            self.trash_selected.clear();
+                            self.trash_selected.insert(item.item.id.clone());
+                        }
+                    }
+
+                    r1.context_menu(|ui| {
+                        let target_items = if self.trash_selected.contains(&item.item.id) {
+                            self.selected_trash_items()
+                        } else {
+                            vec![item.item.clone()]
+                        };
+                        if ui.button("Restore").clicked() {
+                            restore_action = Some(target_items.clone());
+                            ui.close();
+                        }
+                        if ui.button("Delete permanently").clicked() {
+                            purge_action = Some(target_items);
+                            ui.close();
+                        }
+                    });
+                });
+            });
+
+        if let Some(items) = restore_action {
+            self.run_trash_action(
+                format!("Restored {} item(s)", items.len()),
+                move || core::restore_trash_items(&items),
+            );
+        } else if let Some(items) = purge_action {
+            self.confirm = Some(Confirm::PurgeTrash(items));
+        }
+    }
+
     fn navigation_item(
         &mut self,
         ui: &mut egui::Ui,
@@ -3044,7 +3422,7 @@ impl Browser {
         recent: bool,
         location: bool,
     ) {
-        let selected = self.current == path;
+        let selected = !self.trash_open && self.current == path;
         let available = path.is_dir();
         let item_label = if available {
             egui::RichText::new(label)
@@ -3080,8 +3458,7 @@ impl Browser {
                         .truncate()
                         .frame(false)
                         .right_text("");
-                    let item = ui.add_sized(egui::vec2(target_width, 28.0), button);
-                    item
+                    ui.add_sized(egui::vec2(target_width, 28.0), button)
                 })
             },
         );
@@ -3136,7 +3513,7 @@ impl Browser {
                             egui::pos2(drop_response.rect.left() + 4.0, y),
                             egui::pos2(drop_response.rect.right() - 4.0, y),
                         ],
-                        egui::Stroke::new(2.0, stroke.color),
+                        egui::Stroke::new(2.0_f32, stroke.color),
                     );
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
                 }
@@ -3613,6 +3990,10 @@ impl Browser {
     }
 
     fn show_file_list(&mut self, ui: &mut egui::Ui) {
+        if self.trash_open {
+            self.show_trash_view(ui);
+            return;
+        }
         let search_active = !self.query.trim().is_empty();
         let search_pending = search_active && self.search_results.is_none();
         let entries = if search_active {
@@ -3633,18 +4014,24 @@ impl Browser {
                         "Loading folder…"
                     });
                 } else if message.starts_with("Search error:") {
+                    paint_empty_state_icon(ui, EmptyStateKind::Error);
+                    ui.add_space(8.0);
                     ui.heading("Search failed");
                     ui.label(message);
                     if ui.button("Try again").clicked() {
                         self.search();
                     }
                 } else if message.starts_with("Error:") {
+                    paint_empty_state_icon(ui, EmptyStateKind::Error);
+                    ui.add_space(8.0);
                     ui.heading("Could not open this location");
                     ui.label(message);
                     if ui.button("Retry").clicked() {
                         self.load(self.current.clone());
                     }
                 } else if search_active {
+                    paint_empty_state_icon(ui, EmptyStateKind::NoResults);
+                    ui.add_space(8.0);
                     ui.heading("No results found");
                     ui.label(format!("No items match ‘{query}’"));
                     if ui.button("Clear search").clicked() {
@@ -3652,8 +4039,10 @@ impl Browser {
                         self.search();
                     }
                 } else {
+                    paint_empty_state_icon(ui, EmptyStateKind::EmptyFolder);
+                    ui.add_space(8.0);
                     ui.heading("This folder is empty");
-                    ui.label("Create a folder to get started.");
+                    ui.label("Create a folder or drop files here to get started.");
                     if ui.button("New folder").clicked() {
                         self.begin_new_folder();
                     }
@@ -4229,6 +4618,25 @@ impl Browser {
         egui::TopBottomPanel::bottom("status")
             .exact_height(28.0)
             .show(ctx, |ui| {
+                if self.trash_open {
+                    ui.horizontal_centered(|ui| {
+                        let trash_name = platform::trash_name();
+                        if self.trash_loading {
+                            ui.label(format!("Loading {trash_name}…"));
+                        } else {
+                            ui.label(format!("{} in {trash_name}", item_count(self.trash_items.len())));
+                            if !self.trash_selected.is_empty() {
+                                ui.separator();
+                                ui.label(format!(
+                                    "{} item{} selected",
+                                    self.trash_selected.len(),
+                                    if self.trash_selected.len() == 1 { "" } else { "s" }
+                                ));
+                            }
+                        }
+                    });
+                    return;
+                }
                 ui.horizontal_centered(|ui| {
                     let search_active = !self.query.trim().is_empty();
                     let entries: &[Entry] = if !search_active {
@@ -4585,6 +4993,63 @@ impl Browser {
                     self.confirm = None;
                 }
             }
+            Confirm::PurgeTrash(items) => {
+                let trash_name = platform::trash_name();
+                let modal = egui::Modal::new(egui::Id::new("purge-trash-confirmation"))
+                    .show(ctx, |ui| {
+                        ui.heading("Delete permanently?");
+                        ui.label(if items.len() == 1 {
+                            format!("Permanently delete this item from {trash_name}? This cannot be undone.")
+                        } else {
+                            format!(
+                                "Permanently delete these {} items from {trash_name}? This cannot be undone.",
+                                items.len()
+                            )
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("Delete permanently").clicked() {
+                                let items = items.clone();
+                                self.run_trash_action(
+                                    format!("Deleted {} item(s) permanently", items.len()),
+                                    move || core::purge_trash_items(&items),
+                                );
+                            } else if ui.button("Cancel").clicked() {
+                                self.confirm = None;
+                            } else {
+                                self.confirm = Some(Confirm::PurgeTrash(items.clone()));
+                            }
+                        });
+                    });
+                if modal.should_close() {
+                    self.confirm = None;
+                }
+            }
+            Confirm::EmptyTrash => {
+                let trash_name = platform::trash_name();
+                let count = self.trash_items.len();
+                let modal = egui::Modal::new(egui::Id::new("empty-trash-confirmation"))
+                    .show(ctx, |ui| {
+                        ui.heading(format!("Empty {trash_name}?"));
+                        ui.label(format!(
+                            "Permanently delete all {count} item(s) in {trash_name}? This cannot be undone."
+                        ));
+                        ui.horizontal(|ui| {
+                            if ui.button(format!("Empty {trash_name}")).clicked() {
+                                self.run_trash_action(
+                                    format!("Emptied {trash_name}"),
+                                    core::empty_trash,
+                                );
+                            } else if ui.button("Cancel").clicked() {
+                                self.confirm = None;
+                            } else {
+                                self.confirm = Some(Confirm::EmptyTrash);
+                            }
+                        });
+                    });
+                if modal.should_close() {
+                    self.confirm = None;
+                }
+            }
             Confirm::Conflict(paths, destination, action) => {
                 let conflicts = paths
                     .iter()
@@ -4796,8 +5261,7 @@ impl Browser {
                         let natural = texture.size_vec2();
                         let scale = (available.x / natural.x)
                             .min(available.y / natural.y)
-                            .min(1.0)
-                            .max(0.01);
+                            .clamp(0.01, 1.0);
                         ui.centered_and_justified(|ui| {
                             ui.add(
                                 egui::Image::new((texture.id(), natural * scale))
@@ -4939,7 +5403,7 @@ impl Browser {
                     }
                     ui.horizontal(|ui| {
                         if dialog.preview_member.is_some() {
-                            if ui.button("← Archive contents").clicked() {
+                            if ui.button("< Archive contents").clicked() {
                                 open_archive_directory = Some(dialog.directory.clone());
                             }
                             ui.label(dialog.preview_member.as_deref().unwrap_or_default());
@@ -5314,6 +5778,11 @@ fn load_gui_preferences() -> GuiPreferences {
         Some("icons") => ViewMode::Icons,
         _ => ViewMode::Details,
     };
+    preferences.theme = match value.get("theme").and_then(|value| value.as_str()) {
+        Some("light") => ThemeMode::Light,
+        Some("dark") => ThemeMode::Dark,
+        _ => ThemeMode::System,
+    };
     preferences.icon_card_size = value
         .get("icon_card_size")
         .and_then(|value| value.as_u64())
@@ -5388,6 +5857,11 @@ fn save_gui_preferences(preferences: GuiPreferences) -> anyhow::Result<()> {
         ViewMode::List => "list",
         ViewMode::Icons => "icons",
     };
+    let theme = match preferences.theme {
+        ThemeMode::System => "system",
+        ThemeMode::Light => "light",
+        ThemeMode::Dark => "dark",
+    };
     let sort = match preferences.sort {
         SortBy::Name => "name",
         SortBy::Kind => "type",
@@ -5396,6 +5870,7 @@ fn save_gui_preferences(preferences: GuiPreferences) -> anyhow::Result<()> {
     };
     let data = serde_json::json!({
         "view_mode": view_mode,
+        "theme": theme,
         "icon_card_size": preferences.icon_card_size,
         "show_hidden": preferences.show_hidden,
         "details_open": preferences.details_open,
@@ -5602,7 +6077,30 @@ fn navigation_section_header(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     content.add_space(4.0);
-    content.label(if expanded { "▾" } else { "▸" });
+    let (chevron_rect, _) =
+        content.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    let chevron_color = content.visuals().text_color();
+    let chevron_stroke = egui::Stroke::new(1.5_f32, chevron_color);
+    let center = chevron_rect.center();
+    if expanded {
+        content.painter().line_segment(
+            [center + egui::vec2(-3.5, -1.5), center + egui::vec2(0.0, 2.0)],
+            chevron_stroke,
+        );
+        content.painter().line_segment(
+            [center + egui::vec2(0.0, 2.0), center + egui::vec2(3.5, -1.5)],
+            chevron_stroke,
+        );
+    } else {
+        content.painter().line_segment(
+            [center + egui::vec2(-1.5, -3.5), center + egui::vec2(2.0, 0.0)],
+            chevron_stroke,
+        );
+        content.painter().line_segment(
+            [center + egui::vec2(2.0, 0.0), center + egui::vec2(-1.5, 3.5)],
+            chevron_stroke,
+        );
+    }
     content.label(egui::RichText::new(label).strong());
     let clear = show_clear.then(|| {
         let clear_rect = egui::Rect::from_min_size(
@@ -5638,6 +6136,40 @@ fn full_cell_button(ui: &mut egui::Ui, label: String) -> egui::Response {
     target.union(label)
 }
 
+fn paint_trash_icon(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let color = if ui.visuals().dark_mode {
+        egui::Color32::from_gray(170)
+    } else {
+        egui::Color32::from_gray(105)
+    };
+    let stroke = egui::Stroke::new(1.2_f32, color);
+    painter.line_segment(
+        [rect.min + egui::vec2(2.5, 4.5), rect.min + egui::vec2(13.5, 4.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [rect.min + egui::vec2(6.0, 2.5), rect.min + egui::vec2(10.0, 2.5)],
+        stroke,
+    );
+    let body = egui::Rect::from_min_max(
+        rect.min + egui::vec2(4.0, 4.5),
+        rect.max - egui::vec2(4.0, 2.0),
+    );
+    painter.rect_stroke(body, 1.5, stroke, egui::StrokeKind::Middle);
+    painter.line_segment(
+        [rect.min + egui::vec2(6.5, 7.0), rect.min + egui::vec2(6.5, 12.0)],
+        stroke,
+    );
+    painter.line_segment(
+        [rect.min + egui::vec2(9.5, 7.0), rect.min + egui::vec2(9.5, 12.0)],
+        stroke,
+    );
+    response
+}
+
 fn paint_navigation_icon(
     ui: &mut egui::Ui,
     home: bool,
@@ -5656,8 +6188,8 @@ fn paint_navigation_icon(
         let roof_left = rect.left_top() + egui::vec2(2.0, 8.0);
         let roof_top = rect.center_top() + egui::vec2(0.0, 2.0);
         let roof_right = rect.right_top() + egui::vec2(-2.0, 8.0);
-        painter.line_segment([roof_left, roof_top], egui::Stroke::new(1.4, color));
-        painter.line_segment([roof_top, roof_right], egui::Stroke::new(1.4, color));
+        painter.line_segment([roof_left, roof_top], egui::Stroke::new(1.4_f32, color));
+        painter.line_segment([roof_top, roof_right], egui::Stroke::new(1.4_f32, color));
         let body = egui::Rect::from_min_max(
             rect.min + egui::vec2(4.0, 7.0),
             rect.max - egui::vec2(4.0, 1.0),
@@ -5665,7 +6197,7 @@ fn paint_navigation_icon(
         painter.rect_stroke(
             body,
             1.0,
-            egui::Stroke::new(1.2, color),
+            egui::Stroke::new(1.2_f32, color),
             egui::StrokeKind::Middle,
         );
         painter.rect_filled(
@@ -5681,7 +6213,7 @@ fn paint_navigation_icon(
         painter.rect_stroke(
             body,
             2.0,
-            egui::Stroke::new(1.2, color),
+            egui::Stroke::new(1.2_f32, color),
             egui::StrokeKind::Middle,
         );
         painter.line_segment(
@@ -5689,7 +6221,7 @@ fn paint_navigation_icon(
                 body.left_bottom() + egui::vec2(1.0, -3.0),
                 body.right_bottom() + egui::vec2(-1.0, -3.0),
             ],
-            egui::Stroke::new(1.2, color),
+            egui::Stroke::new(1.2_f32, color),
         );
         painter.circle_filled(body.right_bottom() + egui::vec2(-3.0, -1.0), 0.8, color);
     } else {
@@ -5708,17 +6240,65 @@ fn paint_navigation_icon(
         painter.rect_stroke(
             body,
             2.0,
-            egui::Stroke::new(0.9, outline),
+            egui::Stroke::new(0.9_f32, outline),
             egui::StrokeKind::Inside,
         );
         painter.rect_stroke(
             tab,
             1.5,
-            egui::Stroke::new(0.9, outline),
+            egui::Stroke::new(0.9_f32, outline),
             egui::StrokeKind::Inside,
         );
     }
     response
+}
+
+#[derive(Clone, Copy)]
+enum EmptyStateKind {
+    EmptyFolder,
+    NoResults,
+    Error,
+}
+
+fn paint_empty_state_icon(ui: &mut egui::Ui, kind: EmptyStateKind) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let muted = ui.visuals().weak_text_color();
+    match kind {
+        EmptyStateKind::EmptyFolder => {
+            let stroke = egui::Stroke::new(2.0_f32, muted);
+            let body = egui::Rect::from_min_max(
+                rect.min + egui::vec2(5.0, 14.0),
+                rect.max - egui::vec2(5.0, 7.0),
+            );
+            let tab = egui::Rect::from_min_size(
+                rect.min + egui::vec2(7.0, 9.0),
+                egui::vec2(14.0, 6.0),
+            );
+            painter.rect_stroke(body, 4.0, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(tab, 2.0, stroke, egui::StrokeKind::Middle);
+        }
+        EmptyStateKind::NoResults => {
+            let stroke = egui::Stroke::new(2.0_f32, muted);
+            let center = rect.center() - egui::vec2(3.0, 3.0);
+            painter.circle_stroke(center, 11.0, stroke);
+            painter.line_segment(
+                [center + egui::vec2(8.0, 8.0), rect.max - egui::vec2(6.0, 6.0)],
+                stroke,
+            );
+        }
+        EmptyStateKind::Error => {
+            let color = ui.visuals().error_fg_color;
+            let stroke = egui::Stroke::new(2.0_f32, color);
+            let center = rect.center();
+            painter.circle_stroke(center, 16.0, stroke);
+            painter.line_segment(
+                [center - egui::vec2(0.0, 8.0), center + egui::vec2(0.0, 2.0)],
+                stroke,
+            );
+            painter.circle_filled(center + egui::vec2(0.0, 8.0), 1.6, color);
+        }
+    }
 }
 
 fn folder_icon_color(dark_mode: bool) -> egui::Color32 {
@@ -5807,8 +6387,59 @@ fn search_result_count(count: usize) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum NavArrow {
+    Left,
+    Right,
+    Up,
+}
+
+fn nav_arrow_button(
+    ui: &mut egui::Ui,
+    size: f32,
+    enabled: bool,
+    direction: NavArrow,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, 28.0), sense);
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let color = if enabled {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let stroke = egui::Stroke::new(1.6_f32, color);
+    let c = rect.center();
+    let painter = ui.painter();
+    match direction {
+        NavArrow::Left => {
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], stroke);
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(-0.5, -4.5)], stroke);
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(-0.5, 4.5)], stroke);
+        }
+        NavArrow::Right => {
+            painter.line_segment([c + egui::vec2(-5.0, 0.0), c + egui::vec2(5.0, 0.0)], stroke);
+            painter.line_segment([c + egui::vec2(5.0, 0.0), c + egui::vec2(0.5, -4.5)], stroke);
+            painter.line_segment([c + egui::vec2(5.0, 0.0), c + egui::vec2(0.5, 4.5)], stroke);
+        }
+        NavArrow::Up => {
+            painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(0.0, 5.0)], stroke);
+            painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(-4.5, -0.5)], stroke);
+            painter.line_segment([c + egui::vec2(0.0, -5.0), c + egui::vec2(4.5, -0.5)], stroke);
+        }
+    }
+    response
+}
+
 fn sort_indicator(descending: bool, label: &str) -> String {
-    let direction = if descending { "↓" } else { "↑" };
+    let direction = if descending { "v" } else { "^" };
     format!("{label} {direction}")
 }
 

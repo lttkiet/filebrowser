@@ -138,3 +138,23 @@ impl ContentIndex {
         entries
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexes_text_files_and_searches_case_insensitively() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("alpha.txt"), "Hello Rust World").unwrap();
+        fs::write(temp.path().join("beta.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        fs::write(temp.path().join(".hidden.txt"), "Hello Secret").unwrap();
+
+        let index = ContentIndex::build(temp.path(), false).unwrap();
+        let hits = index.search("rust", SortBy::Name, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "alpha.txt");
+
+        assert!(index.search("secret", SortBy::Name, false).is_empty());
+    }
+}

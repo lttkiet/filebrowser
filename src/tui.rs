@@ -247,11 +247,21 @@ impl App {
         let edit_cursor = self.edit_cursor;
         let selected = self.selected.clone();
         let focused_path = self.visible.get(self.cursor).map(|entry| entry.path.clone());
+        let was_indexed = self
+            .content_index
+            .as_ref()
+            .is_some_and(|index| index.root() == path)
+            || self.index_building.is_some();
+        self.invalidate_content_index();
         self.load(path);
         if !query.trim().is_empty() {
             self.query = query;
             self.edit_cursor = edit_cursor.min(self.query.len());
-            self.search();
+            if self.content_search && was_indexed {
+                self.index_current_folder();
+            } else {
+                self.search();
+            }
         }
         self.selected = selected;
         self.pending_cursor = focused_path;
@@ -320,6 +330,7 @@ impl App {
 
     fn invalidate_content_index(&mut self) {
         self.content_index = None;
+        self.index_building = None;
         self.index_generation = self.index_generation.wrapping_add(1);
     }
 
@@ -469,6 +480,7 @@ impl App {
         let sort = self.sort;
         let descending = self.sort_descending;
         let query = self.query.clone();
+        let content_search = self.content_search;
         let search_generation = self.search_generation;
         let search_epoch = self.search_epoch.clone();
         thread::spawn(move || {
@@ -485,7 +497,7 @@ impl App {
             };
             let result = core::list_dir(&path, hidden, sort, descending)
                 .map_err(|error| error.to_string());
-            let search_result = if query.trim().is_empty() {
+            let search_result = if query.trim().is_empty() || content_search {
                 None
             } else {
                 thread::sleep(Duration::from_millis(160));
@@ -663,8 +675,12 @@ impl App {
                 Event::Finished(message, clear_after) => {
                     self.active_operations = self.active_operations.saturating_sub(1);
                     self.message = message;
-                    self.content_index = None;
-                    self.index_generation = self.index_generation.wrapping_add(1);
+                    let was_indexed = self
+                        .content_index
+                        .as_ref()
+                        .is_some_and(|index| index.root() == self.current)
+                        || self.index_building.is_some();
+                    self.invalidate_content_index();
                     if let Some(paths) = clear_after
                         && self.cut
                         && self.clipboard == paths
@@ -673,7 +689,11 @@ impl App {
                         self.cut = false;
                     }
                     if self.content_search && !self.query.trim().is_empty() {
-                        self.search();
+                        if was_indexed {
+                            self.index_current_folder();
+                        } else {
+                            self.search();
+                        }
                     }
                     if self.quit_when_idle && self.active_operations == 0 {
                         self.quit = true;
@@ -781,10 +801,8 @@ impl App {
             let message = if let Some(archive) = &self.archive {
                 if archive.loading {
                     "Reading archive…"
-                } else if let Some(error) = archive.error.as_deref() {
-                    error
                 } else {
-                    "This archive folder is empty"
+                    archive.error.as_deref().unwrap_or("This archive folder is empty")
                 }
             } else if self.message.starts_with("Error:")
                 || self.message.starts_with("Search error:")
@@ -1023,7 +1041,7 @@ impl App {
                     "{}\n{}",
                     sanitize_terminal_text(error),
                     if document.mode == DocumentMode::Edit {
-                        "Ctrl+S retry · r reload · Esc close"
+                        "Ctrl+S retry · Ctrl+R reload · Esc close"
                     } else {
                         "r reload · Esc close"
                     }
@@ -1034,7 +1052,7 @@ impl App {
                     "{}{}\n{}",
                     if document.saving { "Saving… · " } else { "" },
                     if dirty { "Unsaved edits" } else { "Saved" },
-                    "Text entry · Enter newline · Ctrl+S save · Esc close · x discard"
+                    "Text entry · Enter newline · Ctrl+S save · Esc close · Ctrl+D discard"
                 )
             } else {
                 format!("Preview · {}\n↑/↓ scroll · Esc close", document.path.display())
@@ -1309,7 +1327,17 @@ impl App {
             }
             return;
         }
-        if key.code == KeyCode::Char('r') && document.error.is_some() {
+        if key.code == KeyCode::Char('r')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && document.error.is_some()
+        {
+            if document.mode == DocumentMode::Edit
+                && document.contents != document.original_contents
+            {
+                self.message =
+                    "Unsaved edits: Ctrl+S to save or Ctrl+D to discard before reloading".into();
+                return;
+            }
             let path = document.path.clone();
             let member = document.archive_member.clone();
             let mode = document.mode;
@@ -1341,7 +1369,9 @@ impl App {
                     self.save_document();
                     return;
                 }
-                if key.code == KeyCode::Char('x') && !key.modifiers.contains(KeyModifiers::CONTROL) {
+                if key.code == KeyCode::Char('d')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
                     self.document = None;
                     return;
                 }
@@ -1349,7 +1379,7 @@ impl App {
                     if document.contents == document.original_contents {
                         self.document = None;
                     } else {
-                        self.message = "Unsaved edits: Ctrl+S to save or x to discard".into();
+                        self.message = "Unsaved edits: Ctrl+S to save or Ctrl+D to discard".into();
                     }
                     return;
                 }
@@ -1552,10 +1582,10 @@ impl App {
                         (archive.path.clone(), entry.clone())
                     })
                 });
-                if let Some((path, entry)) = selected {
-                    if !entry.is_dir {
-                        self.open_archive_text(path, entry.lookup_path);
-                    }
+                if let Some((path, entry)) = selected
+                    && !entry.is_dir
+                {
+                    self.open_archive_text(path, entry.lookup_path);
                 }
             }
             KeyCode::F(5) => {
@@ -1880,8 +1910,8 @@ fn cursor_input_text(value: &str, cursor: usize, max_width: usize) -> String {
     let cursor = cursor.min(value.len());
     let before = sanitize_terminal_text(&value[..cursor]);
     let after = sanitize_terminal_text(&value[cursor..]);
-    if UnicodeWidthStr::width(before.as_str()) + UnicodeWidthStr::width(after.as_str()) + 1
-        <= max_width
+    if UnicodeWidthStr::width(before.as_str()) + UnicodeWidthStr::width(after.as_str())
+        < max_width
     {
         return format!("{before}▏{after}");
     }

@@ -236,8 +236,10 @@ pub fn write_text(path: &Path, revision: FileRevision, contents: &str) -> anyhow
         }
         if let Err(error) = fs::rename(&staged, path) {
             if let Err(restore_error) = fs::rename(&backup, path) {
-                let _ = fs::remove_dir_all(&transaction);
-                anyhow::bail!("Could not save file ({error}) or restore the original ({restore_error})");
+                anyhow::bail!(
+                    "Could not save file ({error}) or restore the original ({restore_error}); recovery copy remains at {}",
+                    backup.display()
+                );
             }
             let _ = fs::remove_dir_all(&transaction);
             return Err(error.into());
@@ -245,7 +247,7 @@ pub fn write_text(path: &Path, revision: FileRevision, contents: &str) -> anyhow
     }
     let _ = fs::remove_file(&backup).or_else(|_| {
         let mut permissions = fs::metadata(&backup)?.permissions();
-        permissions.set_readonly(false);
+        set_item_readonly(&mut permissions, false);
         fs::set_permissions(&backup, permissions)?;
         fs::remove_file(&backup)
     });
@@ -272,14 +274,14 @@ pub fn set_file_properties(path: &Path, read_only: bool, modified: SystemTime) -
     let was_read_only = metadata.permissions().readonly();
     if was_read_only {
         let mut permissions = metadata.permissions();
-        permissions.set_readonly(false);
+        set_item_readonly(&mut permissions, false);
         fs::set_permissions(path, permissions)?;
     }
     let update_time = set_modified_time(path, modified);
     if let Err(error) = update_time {
         if was_read_only {
             let mut permissions = metadata.permissions();
-            permissions.set_readonly(true);
+            set_item_readonly(&mut permissions, true);
             if let Err(restore_error) = fs::set_permissions(path, permissions) {
                 anyhow::bail!("Could not update modified time ({error}) or restore read-only state ({restore_error})");
             }
@@ -287,9 +289,26 @@ pub fn set_file_properties(path: &Path, read_only: bool, modified: SystemTime) -
         return Err(error.into());
     }
     let mut permissions = metadata.permissions();
-    permissions.set_readonly(read_only);
+    set_item_readonly(&mut permissions, read_only);
     fs::set_permissions(path, permissions)?;
     Ok(())
+}
+
+fn set_item_readonly(permissions: &mut fs::Permissions, read_only: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        permissions.set_mode(if read_only {
+            mode & !0o222
+        } else {
+            mode | 0o200
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        permissions.set_readonly(read_only);
+    }
 }
 
 fn content_fingerprint(contents: &str) -> u64 {
@@ -442,7 +461,12 @@ pub fn search(root: &Path, query: &str, show_hidden: bool) -> anyhow::Result<Vec
                 continue;
             }
             let is_symlink = metadata.file_type().is_symlink();
-            let is_dir = metadata.is_dir() && !is_symlink;
+            let is_dir = if is_symlink {
+                fs::metadata(&path).is_ok_and(|target| target.is_dir())
+            } else {
+                metadata.is_dir()
+            };
+            let recurse = metadata.is_dir() && !is_symlink;
             if name.to_lowercase().contains(&query) {
                 matches.push(Entry {
                     path: path.clone(),
@@ -453,7 +477,7 @@ pub fn search(root: &Path, query: &str, show_hidden: bool) -> anyhow::Result<Vec
                     modified: metadata.modified().ok(),
                 });
             }
-            if is_dir {
+            if recurse {
                 pending.push(path);
             }
         }
@@ -475,7 +499,7 @@ pub fn rename(path: &Path, name: &str) -> anyhow::Result<PathBuf> {
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Cannot rename this path"))?;
     let destination = parent.join(name);
-    if destination.exists() {
+    if path_exists(&destination) && !same_directory_entry(path, &destination) {
         anyhow::bail!("An item with that name already exists");
     }
     fs::rename(path, &destination)?;
@@ -558,6 +582,102 @@ pub fn delete_to_trash(paths: &[PathBuf]) -> anyhow::Result<()> {
         trash::delete(path)?;
     }
     Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct TrashedItem {
+    pub item: trash::TrashItem,
+    pub name: String,
+    pub original_location: String,
+    pub deleted_at: Option<SystemTime>,
+}
+
+pub fn list_trash() -> anyhow::Result<Vec<TrashedItem>> {
+    #[cfg(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    ))]
+    {
+        let mut items = trash::os_limited::list()?
+            .into_iter()
+            .map(|item| {
+                let name = item.name.to_string_lossy().into_owned();
+                let original_location = item.original_parent.to_string_lossy().into_owned();
+                let deleted_at = u64::try_from(item.time_deleted)
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .map(|seconds| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds));
+                TrashedItem {
+                    item,
+                    name,
+                    original_location,
+                    deleted_at,
+                }
+            })
+            .collect::<Vec<_>>();
+        items.sort_by(|a, b| {
+            b.deleted_at
+                .cmp(&a.deleted_at)
+                .then_with(|| natural_name_order(&a.name, &b.name))
+        });
+        Ok(items)
+    }
+    #[cfg(not(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )))]
+    {
+        anyhow::bail!("Listing Trash is not supported on this platform")
+    }
+}
+
+pub fn restore_trash_items(items: &[trash::TrashItem]) -> anyhow::Result<()> {
+    #[cfg(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    ))]
+    {
+        trash::os_limited::restore_all(items.iter().cloned())?;
+        Ok(())
+    }
+    #[cfg(not(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )))]
+    {
+        let _ = items;
+        anyhow::bail!("Restoring from Trash is not supported on this platform")
+    }
+}
+
+pub fn purge_trash_items(items: &[trash::TrashItem]) -> anyhow::Result<()> {
+    #[cfg(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    ))]
+    {
+        trash::os_limited::purge_all(items.iter().cloned())?;
+        Ok(())
+    }
+    #[cfg(not(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+    )))]
+    {
+        let _ = items;
+        anyhow::bail!("Emptying Trash is not supported on this platform")
+    }
+}
+
+pub fn empty_trash() -> anyhow::Result<()> {
+    let items = list_trash()?
+        .into_iter()
+        .map(|entry| entry.item)
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return Ok(());
+    }
+    purge_trash_items(&items)
 }
 
 pub fn parent(path: &Path) -> Option<PathBuf> {
@@ -686,6 +806,22 @@ fn extension(name: &str) -> String {
         .to_lowercase()
 }
 
+fn same_directory_entry(a: &Path, b: &Path) -> bool {
+    let a_symlink = fs::symlink_metadata(a).is_ok_and(|meta| meta.file_type().is_symlink());
+    let b_symlink = fs::symlink_metadata(b).is_ok_and(|meta| meta.file_type().is_symlink());
+    if a_symlink || b_symlink {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            return a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy());
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            return a == b;
+        }
+    }
+    equivalent_path(a, b)
+}
+
 fn equivalent_path(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -728,9 +864,9 @@ fn replace_transfer(source: &Path, target: &Path, action: Transfer) -> anyhow::R
 
     if let Err(error) = fs::rename(&staged, target) {
         if had_target && let Err(restore_error) = fs::rename(&backup, target) {
-            let _ = fs::remove_dir_all(&transaction);
             anyhow::bail!(
-                "Could not install replacement ({error}) or restore the previous item ({restore_error})"
+                "Could not install replacement ({error}) or restore the previous item ({restore_error}); recovery copy remains at {}",
+                backup.display()
             );
         }
         let _ = fs::remove_dir_all(&transaction);
@@ -740,15 +876,11 @@ fn replace_transfer(source: &Path, target: &Path, action: Transfer) -> anyhow::R
     if action == Transfer::Move
         && let Err(error) = remove_path(source)
     {
-        let _ = remove_path(target);
-        if had_target && let Err(restore_error) = fs::rename(&backup, target) {
-            let _ = fs::remove_dir_all(&transaction);
-            anyhow::bail!(
-                "Could not finish the move ({error}) or restore the previous item ({restore_error})"
-            );
+        if had_target {
+            let _ = remove_path(&backup);
         }
         let _ = fs::remove_dir_all(&transaction);
-        return Err(error);
+        anyhow::bail!("Moved to destination, but could not completely remove source: {error}");
     }
 
     if had_target {
@@ -794,13 +926,14 @@ fn copy_path_inner(source: &Path, target: &Path) -> anyhow::Result<()> {
                 let entry = entry?;
                 copy_path(&entry.path(), &target.join(entry.file_name()))?;
             }
+            fs::set_permissions(target, metadata.permissions())?;
             Ok(())
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(target);
         }
         result?;
-    } else {
+    } else if metadata.is_file() {
         let mut input = fs::File::open(source)?;
         let mut output = fs::OpenOptions::new()
             .write(true)
@@ -813,6 +946,8 @@ fn copy_path_inner(source: &Path, target: &Path) -> anyhow::Result<()> {
             let _ = fs::remove_file(target);
             return Err(error.into());
         }
+    } else {
+        anyhow::bail!("Cannot copy special file: {}", source.display());
     }
     Ok(())
 }
@@ -825,8 +960,9 @@ fn move_path(source: &Path, target: &Path) -> anyhow::Result<()> {
                 anyhow::anyhow!("Move failed ({rename_error}); fallback copy failed ({copy_error})")
             })?;
             if let Err(error) = remove_path(source) {
-                let _ = remove_path(target);
-                return Err(error);
+                anyhow::bail!(
+                    "Copied to destination, but could not completely remove source: {error}"
+                );
             }
             Ok(())
         }
@@ -1011,5 +1147,123 @@ mod tests {
         symlink(&outside, root.join("linked")).unwrap();
 
         assert!(search(&root, "secret", false).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_classifies_directory_symlinks_as_folders_without_recursing() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("linked_child.txt"), "secret").unwrap();
+        symlink(&outside, root.join("linked_dir")).unwrap();
+
+        let matches = search(&root, "linked", false).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "linked_dir");
+        assert!(matches[0].is_dir);
+        assert!(matches[0].is_symlink);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_to_overwrite_broken_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src.txt");
+        let dst = temp.path().join("broken-link");
+        fs::write(&src, "hello").unwrap();
+        symlink(temp.path().join("missing-target"), &dst).unwrap();
+
+        assert!(rename(&src, "broken-link").is_err());
+        assert!(path_exists(&src));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_file_properties_does_not_make_file_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("note.txt");
+        fs::write(&file, "note").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let props = file_properties(&file).unwrap();
+        assert!(props.read_only);
+
+        set_file_properties(&file, false, SystemTime::now()).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0);
+        assert_ne!(mode & 0o200, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_to_overwrite_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data.txt");
+        let link = temp.path().join("link.txt");
+        fs::write(&data, "important data").unwrap();
+        symlink(&data, &link).unwrap();
+
+        assert!(rename(&link, "data.txt").is_err());
+        assert_eq!(fs::read_to_string(&data).unwrap(), "important data");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_preserves_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("private");
+        let dst = temp.path().join("dst");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("secret.txt"), "top secret").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&dst).unwrap();
+
+        transfer(&[src], &dst, Transfer::Copy, ConflictChoice::Cancel).unwrap();
+        let copied_mode = fs::metadata(dst.join("private")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(copied_mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_rejects_fifo_without_hanging() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe");
+        let dst = temp.path().join("dst");
+        fs::create_dir(&dst).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let result = transfer(&[fifo], &dst, Transfer::Copy, ConflictChoice::Cancel);
+        assert!(result.is_err());
+        assert!(!path_exists(&dst.join("pipe")));
+    }
+
+    #[test]
+    fn write_text_rejects_stale_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("doc.txt");
+        fs::write(&file, "v1").unwrap();
+        let loaded = read_text(&file, MAX_TEXT_BYTES).unwrap();
+        fs::write(&file, "v2").unwrap();
+
+        assert!(write_text(&file, loaded.revision, "v3").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v2");
     }
 }
